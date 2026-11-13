@@ -91,6 +91,13 @@ static const struct ov13850_mode supported_modes[] = {
 		.id = OV13850_MODE_2688_1520,
 		.width = 4224,
 		.height = 3136,
+		.exp_def =,
+		.hts_def =,
+		.hts_min =,
+		.vts_def =,
+		.pixel_rate =,
+		.reg_list =,
+
 	},
 };
 static int ov13850_probe(struct i2c_client *client)
