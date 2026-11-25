@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Device tree overlay for the ArmSoM Camera Module 1 (OmniVision OV13850)
+ * attached to the MIPI CSI0 connector of the ArmSoM Sige5.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/rockchip,rk3576-cru.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/media/video-interface-devices.h>
+#include <dt-bindings/media/video-interfaces.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+&{/} {
+	avdd_cam0: regulator-avdd-cam0 {
+		compatible = "regulator-fixed";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-name = "avdd_cam0";
+		vin-supply = <&vcc_3v3_s0>;
+	};
+
+	dovdd_cam0: regulator-dovdd-cam0 {
+		compatible = "regulator-fixed";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-name = "dovdd_cam0";
+		vin-supply = <&vcc_3v3_s0>;
+	};
+
+	dvdd_cam0: regulator-dvdd-cam0 {
+		compatible = "regulator-fixed";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-name = "dvdd_cam0";
+		vin-supply = <&vcc_3v3_s0>;
+	};
+};
+
+&csi1 {
+	status = "okay";
+};
+
+&csi1_in {
+	csi1_input: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+		data-lanes = <1 2 3 4>;
+		link-frequencies = /bits/ 64 <600000000>;
+		remote-endpoint = <&ov13850_output>;
+	};
+};
+
+&csi_dphy0 {
+	status = "okay";
+};
+
+&i2c5 {
+	pinctrl-0 = <&i2c5m3_xfer>;
+	pinctrl-names = "default";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	status = "okay";
+
+	ov13850: camera-sensor@10 {
+		compatible = "ovti,ov13850";
+		reg = <0x10>;
+		assigned-clocks = <&cru CLK_MIPI_CAMERAOUT_M1>;
+		assigned-clock-rates = <24000000>;
+		avdd-supply = <&avdd_cam0>;
+		clocks = <&cru CLK_MIPI_CAMERAOUT_M1>;
+		dovdd-supply = <&dovdd_cam0>;
+		dvdd-supply = <&dvdd_cam0>;
+		orientation = <MEDIA_ORIENTATION_EXTERNAL>;
+		pinctrl-0 = <&cam0_pwdn &cam0_rstn &cam_clk1m0_clk1>;
+		pinctrl-names = "default";
+		powerdown-gpios = <&gpio3 RK_PD0 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&gpio3 RK_PC6 GPIO_ACTIVE_LOW>;
+
+		port {
+			ov13850_output: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <600000000>;
+				remote-endpoint = <&csi1_input>;
+			};
+		};
+	};
+};
+
+&pinctrl {
+	cam0 {
+		cam0_pwdn: cam0-pwdn-pinctrl {
+			rockchip,pins = <3 RK_PD0 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		cam0_rstn: cam0-rstn-pinctrl {
+			rockchip,pins = <3 RK_PC6 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+&vicap {
+	status = "okay";
+};
+
+&vicap_mmu {
+	status = "okay";
+};
