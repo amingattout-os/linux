@@ -14,23 +14,18 @@
 #include <linux/clk.h>
 #include <linux/container_of.h>
 #include <linux/delay.h>
-#include <linux/dev_printk.h>
-#include <linux/device-id/of.h>
 #include <linux/device/devres.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
-#include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
-#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/types.h>
 #include <linux/units.h>
-#include <media/media-entity.h>
-#include <media/v4l2-async.h>
+
 #include <media/v4l2-cci.h>
-#include <media/v4l2-common.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-mediabus.h>
@@ -43,6 +38,13 @@
 #define OV13850_REG_SOFTWARE_RST	CCI_REG8(0x0103)
 #define OV13850_SOFTWARE_RST		BIT(0)
 
+#define OV13850_REG_PLL1_PREDIV		CCI_REG8(0x0300)
+#define OV13850_REG_PLL1_DIVP		CCI_REG16(0x0301)
+#define OV13850_REG_PLL1_DIVM		CCI_REG8(0x0303)
+#define OV13850_REG_PLL1_DIV_MIPI	CCI_REG8(0x0304)
+#define OV13850_PLL1_DIV_MIPI_8		0x03
+#define OV13850_REG_PLL1_PREDIVP	CCI_REG8(0x030a)
+
 #define OV13850_REG_CHIP_ID		CCI_REG16(0x300a)
 #define OV13850_CHIP_ID			0xd850
 
@@ -53,6 +55,7 @@
 #define OV13850_EXPOSURE_MIN		4
 #define OV13850_EXPOSURE_STEP		1
 #define OV13850_EXPOSURE_MARGIN		16
+#define OV13850_EXPOSURE_DEFAULT	1536
 
 /* Real gain format, the 4 least significant bits are the fractional part */
 #define OV13850_REG_GAIN		CCI_REG16(0x350a)
@@ -60,6 +63,17 @@
 #define OV13850_GAIN_MAX		0xf8
 #define OV13850_GAIN_STEP		1
 #define OV13850_GAIN_DEFAULT		0x10
+
+#define OV13850_REG_PLL2_PREDIV		CCI_REG8(0x3611)
+#define OV13850_PLL2_CP_DEFAULT		0x10
+#define OV13850_PLL2_PREDIVP_SHIFT	3
+#define OV13850_REG_PLL2_SYS_DIV	CCI_REG8(0x3612)
+#define OV13850_PLL2_DIVS_SHIFT		4
+#define OV13850_REG_PLL2_DIV_SRAM_DAC	CCI_REG8(0x3613)
+#define OV13850_PLL2_DIV_SRAM_DAC_4	0x33
+#define OV13850_REG_PLL2_DIVP_L		CCI_REG8(0x3614)
+#define OV13850_REG_PLL2_DIVP_H		CCI_REG8(0x3615)
+#define OV13850_PLL2_PUMP_DIV		0x0c
 
 #define OV13850_REG_H_CROP_START	CCI_REG16(0x3800)
 #define OV13850_REG_V_CROP_START	CCI_REG16(0x3802)
@@ -69,8 +83,10 @@
 #define OV13850_REG_V_OUTPUT_SIZE	CCI_REG16(0x380a)
 
 #define OV13850_REG_HTS			CCI_REG16(0x380c)
+#define OV13850_HTS			4800
 
 #define OV13850_REG_VTS			CCI_REG16(0x380e)
+#define OV13850_VTS_DEFAULT		3328
 #define OV13850_VTS_MAX			0x7fff
 
 #define OV13850_REG_H_WIN_OFF		CCI_REG16(0x3810)
@@ -81,13 +97,30 @@
 #define OV13850_REG_FORMAT1		CCI_REG8(0x3821) /* Horizontal */
 #define OV13850_FORMAT1_MIRROR		BIT(2)
 
+#define OV13850_REG_MIPI_PCLK_PERIOD	CCI_REG8(0x4837)
+
 #define OV13850_REG_TEST_PATTERN	CCI_REG8(0x5e00)
 #define OV13850_TEST_PATTERN_ENABLE	BIT(7)
 #define OV13850_TEST_PATTERN_BAR_SHIFT	2
 
 #define OV13850_LANES			4
-#define OV13850_EXTCLK_FREQ		(24 * HZ_PER_MHZ)
-#define OV13850_LINK_FREQ_600MHZ	(600 * HZ_PER_MHZ)
+#define OV13850_BITS_PER_SAMPLE		10
+#define OV13850_PIXELS_PER_SCLK		4
+
+#define OV13850_EXTCLK_MIN		(6 * HZ_PER_MHZ)
+#define OV13850_EXTCLK_MAX		(64 * HZ_PER_MHZ)
+
+/* Limits shared by the two PLLs */
+#define OV13850_PLL_IN_MIN		(4 * HZ_PER_MHZ)
+#define OV13850_PLL_IN_MAX		(27 * HZ_PER_MHZ)
+#define OV13850_PLL_VCO_MIN		(500 * HZ_PER_MHZ)
+#define OV13850_PLL_VCO_MAX		(1200 * HZ_PER_MHZ)
+#define OV13850_PLL_DIVP_MAX		1023
+
+#define OV13850_PLL1_DIVM_MAX		15
+#define OV13850_PLL2_VCO		(960ULL * HZ_PER_MHZ)
+#define OV13850_SYS_PREDIV_MAX		15
+#define OV13850_SCLK_MAX		(126 * HZ_PER_MHZ)
 
 #define OV13850_PIXEL_ARRAY_WIDTH	4256
 #define OV13850_PIXEL_ARRAY_HEIGHT	3152
@@ -106,15 +139,38 @@ static const char *const ov13850_supply_names[] = {
 	"dvdd", /* Digital core power */
 };
 
-struct ov13850_mode {
-	u32 width;
-	u32 height;
-	u32 hts_def;
-	u32 vts_def;
-	u32 exp_def;
-	u32 pixel_rate;
-	const struct cci_reg_sequence *reg_list;
-	unsigned int num_regs;
+static const struct v4l2_rect ov13850_native_area = {
+	.width = OV13850_PIXEL_ARRAY_WIDTH,
+	.height = OV13850_PIXEL_ARRAY_HEIGHT,
+};
+
+static const struct v4l2_rect ov13850_active_area = {
+	.left = OV13850_DUMMY_COLUMNS,
+	.top = OV13850_DUMMY_ROWS,
+	.width = OV13850_PIXEL_ARRAY_WIDTH - 2 * OV13850_DUMMY_COLUMNS,
+	.height = OV13850_PIXEL_ARRAY_HEIGHT - 2 * OV13850_DUMMY_ROWS,
+};
+
+/* Pre-dividers /1, /1.5, /2, /2.5, /3, /4, /6 and /8, doubled */
+static const u8 ov13850_pll_prediv_x2[] = { 2, 3, 4, 5, 6, 8, 12, 16 };
+
+/* System clock dividers /1, /1.5, /2, /2.5, /3, /3.5, /4 and /5, doubled */
+static const u8 ov13850_sys_div_x2[] = { 2, 3, 4, 5, 6, 7, 8, 10 };
+
+struct ov13850_pll {
+	u8 predivp;
+	u8 prediv;
+	u16 divp;
+};
+
+struct ov13850_clocks {
+	struct ov13850_pll pll1;
+	u8 pll1_divm;
+	struct ov13850_pll pll2;
+	u8 sys_prediv;
+	u8 sys_div;
+	u8 pclk_period;
+	u64 pixel_rate;
 };
 
 struct ov13850 {
@@ -129,11 +185,11 @@ struct ov13850 {
 	struct media_pad pad;
 
 	u32 clock_rate;
+	s64 link_freq;
+	struct ov13850_clocks clocks;
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure;
-
-	const struct ov13850_mode *cur_mode;
 };
 
 static inline struct ov13850 *to_ov13850(struct v4l2_subdev *sd)
@@ -142,20 +198,14 @@ static inline struct ov13850 *to_ov13850(struct v4l2_subdev *sd)
 }
 
 /*
- * Settings of the R2A revision of the sensor for a 24 MHz external clock and
- * 1200 Mbps per lane on 4 lanes. The registers that the datasheet does not
- * describe keep the values of the vendor settings.
+ * Settings of the R2A revision of the sensor for a 4-lane readout without
+ * binning or subsampling. The clock tree and the window are programmed
+ * separately. The registers that the datasheet does not describe keep the
+ * values of the vendor settings.
  */
 static const struct cci_reg_sequence ov13850_global_regs[] = {
 	/* Immediate standby when the streaming is stopped */
 	{ CCI_REG8(0x0102), 0x01 },
-
-	/* PLL1: 24 MHz / 1 * 50 = 1200 MHz, 1200 Mbps per lane */
-	{ CCI_REG8(0x0300), 0x00 },
-	{ CCI_REG8(0x0301), 0x00 },
-	{ CCI_REG8(0x0302), 0x32 },
-	{ CCI_REG8(0x0303), 0x00 },
-	{ CCI_REG8(0x030a), 0x00 },
 
 	/* System control: MIPI, 10 bits per pixel, 4 data lanes */
 	{ CCI_REG8(0x300f), 0x11 },
@@ -202,11 +252,6 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 	{ CCI_REG8(0x360c), 0x09 },
 	{ CCI_REG8(0x360f), 0x02 },
 
-	/* PLL2: 24 MHz / 1 * 40 = 960 MHz, the multiplier is the reset value */
-	{ CCI_REG8(0x3611), 0x10 },
-	{ CCI_REG8(0x3613), 0x33 },
-	{ CCI_REG8(0x3615), 0x0c },
-
 	/* Undocumented */
 	{ CCI_REG8(0x3616), 0x0e },
 	{ CCI_REG8(0x3641), 0x02 },
@@ -225,12 +270,15 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 	{ CCI_REG8(0x3707), 0x44 },
 	{ CCI_REG8(0x3708), 0x3c },
 	{ CCI_REG8(0x3709), 0x1f },
+	{ CCI_REG8(0x370a), 0x24 },
 	{ CCI_REG8(0x370b), 0x3c },
 	{ CCI_REG8(0x3720), 0x55 },
 	{ CCI_REG8(0x3722), 0x84 },
 	{ CCI_REG8(0x3728), 0x40 },
+	{ CCI_REG8(0x372a), 0x04 },
 	{ CCI_REG8(0x372b), 0x02 },
 	{ CCI_REG8(0x372e), 0x22 },
+	{ CCI_REG8(0x372f), 0xa0 },
 	{ CCI_REG8(0x3730), 0x00 },
 	{ CCI_REG8(0x3731), 0x00 },
 	{ CCI_REG8(0x3732), 0x00 },
@@ -259,12 +307,22 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 	{ CCI_REG8(0x3d8c), 0x73 },
 	{ CCI_REG8(0x3d8d), 0xbf },
 
+	/* Timing control: no subsampling, no binning */
+	{ CCI_REG8(0x3814), 0x11 },
+	{ CCI_REG8(0x3815), 0x11 },
+	{ OV13850_REG_FORMAT0, 0x00 },
+	{ OV13850_REG_FORMAT1, 0x00 },
+
 	/* Timing control */
 	{ CCI_REG8(0x3823), 0x00 },
 	{ CCI_REG8(0x3826), 0x00 },
 	{ CCI_REG8(0x3827), 0x02 },
 	{ CCI_REG8(0x3834), 0x00 },
 	{ CCI_REG8(0x3835), 0x1c },
+
+	/* Undocumented */
+	{ CCI_REG8(0x3836), 0x04 },
+	{ CCI_REG8(0x3837), 0x01 },
 
 	/* BLC control */
 	{ CCI_REG8(0x4000), 0xf1 },
@@ -277,6 +335,14 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 	{ CCI_REG8(0x401b), 0x00 },
 	{ CCI_REG8(0x401c), 0x00 },
 	{ CCI_REG8(0x401d), 0x00 },
+	{ CCI_REG8(0x4020), 0x02 },
+	{ CCI_REG8(0x4021), 0x4c },
+	{ CCI_REG8(0x4022), 0x0e },
+	{ CCI_REG8(0x4023), 0x37 },
+	{ CCI_REG8(0x4024), 0x0f },
+	{ CCI_REG8(0x4025), 0x1c },
+	{ CCI_REG8(0x4026), 0x0f },
+	{ CCI_REG8(0x4027), 0x1f },
 	{ CCI_REG8(0x4028), 0x00 },
 	{ CCI_REG8(0x4029), 0x02 },
 	{ CCI_REG8(0x402a), 0x04 },
@@ -291,6 +357,7 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 
 	/* ADC sync control */
 	{ CCI_REG8(0x4500), 0x82 },
+	{ CCI_REG8(0x4501), 0x38 },
 
 	/* Undocumented */
 	{ CCI_REG8(0x458b), 0x00 },
@@ -298,11 +365,10 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 	{ CCI_REG8(0x459d), 0x00 },
 	{ CCI_REG8(0x459e), 0x00 },
 
-	/* VFIFO control */
+	/* VFIFO control: automatic read start */
+	{ CCI_REG8(0x4601), 0x04 },
 	{ CCI_REG8(0x4602), 0x22 },
-
-	/* MIPI control: PCLK period for 1200 Mbps per lane */
-	{ CCI_REG8(0x4837), 0x0d },
+	{ CCI_REG8(0x4603), 0x00 },
 
 	/* Temperature monitor */
 	{ CCI_REG8(0x4d00), 0x04 },
@@ -330,9 +396,11 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 	{ CCI_REG8(0x536f), 0x01 },
 	{ CCI_REG8(0x5370), 0x4c },
 	{ CCI_REG8(0x5400), 0x00 },
+	{ CCI_REG8(0x5401), 0x71 },
 	{ CCI_REG8(0x5402), 0x00 },
 	{ CCI_REG8(0x5403), 0x00 },
 	{ CCI_REG8(0x5404), 0x00 },
+	{ CCI_REG8(0x5405), 0x80 },
 	{ CCI_REG8(0x540c), 0x05 },
 	{ CCI_REG8(0x5501), 0x00 },
 	{ CCI_REG8(0x5b00), 0x00 },
@@ -345,64 +413,6 @@ static const struct cci_reg_sequence ov13850_global_regs[] = {
 	{ CCI_REG8(0x5e10), 0x1c },
 };
 
-/* 4224x3136, the whole active pixel array, at 30 fps */
-static const struct cci_reg_sequence ov13850_4224x3136_regs[] = {
-	/* PLL2: 960 MHz / 8 = 120 MHz system clock */
-	{ CCI_REG8(0x3612), 0x07 },
-
-	/* Undocumented */
-	{ CCI_REG8(0x370a), 0x24 },
-	{ CCI_REG8(0x372a), 0x04 },
-	{ CCI_REG8(0x372f), 0xa0 },
-
-	/* Timing control: no subsampling, no binning */
-	{ CCI_REG8(0x3814), 0x11 },
-	{ CCI_REG8(0x3815), 0x11 },
-	{ CCI_REG8(0x3820), 0x00 },
-	{ CCI_REG8(0x3821), 0x00 },
-
-	/* Undocumented */
-	{ CCI_REG8(0x3836), 0x04 },
-	{ CCI_REG8(0x3837), 0x01 },
-
-	/* BLC control */
-	{ CCI_REG8(0x4020), 0x02 },
-	{ CCI_REG8(0x4021), 0x4c },
-	{ CCI_REG8(0x4022), 0x0e },
-	{ CCI_REG8(0x4023), 0x37 },
-	{ CCI_REG8(0x4024), 0x0f },
-	{ CCI_REG8(0x4025), 0x1c },
-	{ CCI_REG8(0x4026), 0x0f },
-	{ CCI_REG8(0x4027), 0x1f },
-
-	/* ADC sync control */
-	{ CCI_REG8(0x4501), 0x38 },
-
-	/* VFIFO control: automatic read start */
-	{ CCI_REG8(0x4601), 0x04 },
-	{ CCI_REG8(0x4603), 0x00 },
-
-	/* Undocumented */
-	{ CCI_REG8(0x5401), 0x71 },
-	{ CCI_REG8(0x5405), 0x80 },
-};
-
-static const struct ov13850_mode ov13850_supported_modes[] = {
-	{
-		.width = 4224,
-		.height = 3136,
-		.exp_def = 1536,
-		.hts_def = 4800,
-		.vts_def = 3328,
-		/* 4 pixels per system clock period, HTS is in pixels */
-		.pixel_rate = 480000000,
-		.reg_list = ov13850_4224x3136_regs,
-		.num_regs = ARRAY_SIZE(ov13850_4224x3136_regs),
-	},
-};
-
-static const s64 ov13850_link_freq_menu[] = { OV13850_LINK_FREQ_600MHZ };
-
 static const char *const ov13850_test_pattern_menu[] = {
 	"Disabled",
 	"Vertical Color Bar Type 1",
@@ -411,12 +421,220 @@ static const char *const ov13850_test_pattern_menu[] = {
 	"Vertical Color Bar Type 4"
 };
 
-static void ov13850_fill_fmt(const struct ov13850_mode *mode,
+/*
+ * Clock tree
+ *
+ * Both PLLs divide the external clock with two pre-dividers, multiply it and
+ * divide it again. PLL1 generates the MIPI clocks: the lane bit rate is the
+ * VCO frequency divided by DIVM + 1, and the MIPI PCLK is the bit rate
+ * divided by 8. PLL2 generates the system clock, during each cycle of which
+ * the sensor core reads out 4 pixels, and the DAC and SRAM clocks.
+ *
+ * As in the datasheet sample settings, the PLL2 VCO runs close to 960 MHz
+ * whatever the external clock, with the DAC and SRAM clocks at a quarter of
+ * it. Only the system clock divider follows the link frequency, as in the
+ * vendor settings: it is the smallest one for which the CSI-2 link is not
+ * slower than the readout. The VFIFO read start is automatic, which the
+ * vendor settings only use with a link at most 15/14 faster than the
+ * readout, so the link frequencies that exceed this ratio are refused.
+ */
+
+static bool ov13850_pll_input_valid(u32 extclk, unsigned int div_x2)
+{
+	/* The PLL input frequency is extclk * 2 / div_x2 */
+	return 2ULL * extclk >= (u64)OV13850_PLL_IN_MIN * div_x2 &&
+	       2ULL * extclk <= (u64)OV13850_PLL_IN_MAX * div_x2;
+}
+
+/*
+ * Find the pre-dividers and the multiplier that produce exactly @vco from
+ * @extclk, with the highest PLL input frequency.
+ */
+static bool ov13850_pll1_find(u32 extclk, u64 vco, struct ov13850_pll *pll)
+{
+	unsigned int best_div_x2 = UINT_MAX;
+	unsigned int p, i;
+
+	for (p = 0; p < 2; p++) {
+		for (i = 0; i < ARRAY_SIZE(ov13850_pll_prediv_x2); i++) {
+			unsigned int div_x2 = ov13850_pll_prediv_x2[i] << p;
+			u64 divp, rem;
+
+			if (div_x2 >= best_div_x2 ||
+			    !ov13850_pll_input_valid(extclk, div_x2))
+				continue;
+
+			divp = div64_u64_rem(vco * div_x2, 2ULL * extclk, &rem);
+			if (rem || !divp || divp > OV13850_PLL_DIVP_MAX)
+				continue;
+
+			best_div_x2 = div_x2;
+			pll->predivp = p;
+			pll->prediv = i;
+			pll->divp = divp;
+		}
+	}
+
+	return best_div_x2 != UINT_MAX;
+}
+
+/*
+ * Find the pre-dividers and the multiplier that produce from @extclk the VCO
+ * frequency closest to OV13850_PLL2_VCO.
+ */
+static bool ov13850_pll2_find(u32 extclk, struct ov13850_pll *pll)
+{
+	u64 best_err = U64_MAX;
+	unsigned int p, i;
+
+	for (p = 0; p < 2; p++) {
+		for (i = 0; i < ARRAY_SIZE(ov13850_pll_prediv_x2); i++) {
+			unsigned int div_x2 = ov13850_pll_prediv_x2[i] << p;
+			u64 divp, vco, err;
+
+			if (!ov13850_pll_input_valid(extclk, div_x2))
+				continue;
+
+			divp = DIV_ROUND_CLOSEST_ULL(OV13850_PLL2_VCO * div_x2,
+						     2 * extclk);
+			if (!divp || divp > OV13850_PLL_DIVP_MAX)
+				continue;
+
+			vco = div_u64(2ULL * extclk * divp, div_x2);
+			if (vco < OV13850_PLL_VCO_MIN ||
+			    vco > OV13850_PLL_VCO_MAX)
+				continue;
+
+			err = abs_diff(vco, OV13850_PLL2_VCO);
+			if (err >= best_err)
+				continue;
+
+			best_err = err;
+			pll->predivp = p;
+			pll->prediv = i;
+			pll->divp = divp;
+		}
+	}
+
+	return best_err != U64_MAX;
+}
+
+static int ov13850_calc_clocks(u32 extclk, u64 link_freq,
+			       struct ov13850_clocks *clk)
+{
+	unsigned int best_div_x2 = UINT_MAX;
+	u64 bit_rate = 2 * link_freq;
+	unsigned int divm, d, sp;
+	u64 vco_num, vco_den;
+	u64 period;
+
+	for (divm = 0; divm <= OV13850_PLL1_DIVM_MAX; divm++) {
+		u64 vco = bit_rate * (divm + 1);
+
+		if (vco > OV13850_PLL_VCO_MAX)
+			return -EINVAL;
+
+		if (vco >= OV13850_PLL_VCO_MIN &&
+		    ov13850_pll1_find(extclk, vco, &clk->pll1))
+			break;
+	}
+	if (divm > OV13850_PLL1_DIVM_MAX)
+		return -EINVAL;
+
+	clk->pll1_divm = divm;
+
+	/* Period of the MIPI PCLK, in units of 0.5 ns */
+	period = DIV_ROUND_CLOSEST_ULL(16ULL * HZ_PER_GHZ, (u32)bit_rate);
+	if (!period || period > U8_MAX)
+		return -EINVAL;
+
+	clk->pclk_period = period;
+
+	if (!ov13850_pll2_find(extclk, &clk->pll2))
+		return -EINVAL;
+
+	/* The PLL2 VCO frequency is vco_num / vco_den */
+	vco_num = 2ULL * extclk * clk->pll2.divp;
+	vco_den = ov13850_pll_prediv_x2[clk->pll2.prediv] << clk->pll2.predivp;
+
+	/*
+	 * The system clock is the VCO frequency divided by div_x2 / 2, the
+	 * product of the (sp + 1) pre-divider and of the system divider. Find
+	 * the smallest divider for which neither the system clock exceeds its
+	 * maximum nor the readout throughput exceeds the link bandwidth.
+	 */
+	for (d = 0; d < ARRAY_SIZE(ov13850_sys_div_x2); d++) {
+		for (sp = 0; sp <= OV13850_SYS_PREDIV_MAX; sp++) {
+			unsigned int div_x2 = (sp + 1) * ov13850_sys_div_x2[d];
+			u64 den = vco_den * div_x2;
+
+			if (div_x2 >= best_div_x2)
+				continue;
+
+			if (2 * vco_num > (u64)OV13850_SCLK_MAX * den)
+				continue;
+
+			if (2 * vco_num * OV13850_PIXELS_PER_SCLK *
+			    OV13850_BITS_PER_SAMPLE >
+			    bit_rate * OV13850_LANES * den)
+				continue;
+
+			best_div_x2 = div_x2;
+			clk->sys_div = d;
+			clk->sys_prediv = sp;
+		}
+	}
+	if (best_div_x2 == UINT_MAX)
+		return -EINVAL;
+
+	/* Refuse a link more than 15/14 faster than the readout */
+	if (14 * bit_rate * OV13850_LANES * vco_den * best_div_x2 >
+	    15 * 2 * vco_num * OV13850_PIXELS_PER_SCLK *
+	    OV13850_BITS_PER_SAMPLE)
+		return -EINVAL;
+
+	clk->pixel_rate = div64_u64(2 * vco_num * OV13850_PIXELS_PER_SCLK,
+				    vco_den * best_div_x2);
+
+	return 0;
+}
+
+static int ov13850_write_clocks(struct ov13850 *ov13850)
+{
+	const struct ov13850_clocks *clk = &ov13850->clocks;
+	struct regmap *rm = ov13850->regmap;
+	int ret = 0;
+
+	cci_write(rm, OV13850_REG_PLL1_PREDIVP, clk->pll1.predivp, &ret);
+	cci_write(rm, OV13850_REG_PLL1_PREDIV, clk->pll1.prediv, &ret);
+	cci_write(rm, OV13850_REG_PLL1_DIVP, clk->pll1.divp, &ret);
+	cci_write(rm, OV13850_REG_PLL1_DIVM, clk->pll1_divm, &ret);
+	cci_write(rm, OV13850_REG_PLL1_DIV_MIPI, OV13850_PLL1_DIV_MIPI_8, &ret);
+
+	cci_write(rm, OV13850_REG_PLL2_PREDIV, OV13850_PLL2_CP_DEFAULT |
+		  (clk->pll2.predivp << OV13850_PLL2_PREDIVP_SHIFT) |
+		  clk->pll2.prediv, &ret);
+	cci_write(rm, OV13850_REG_PLL2_SYS_DIV,
+		  (clk->sys_div << OV13850_PLL2_DIVS_SHIFT) | clk->sys_prediv,
+		  &ret);
+	/* SRAM and DAC clocks at a quarter of the VCO frequency */
+	cci_write(rm, OV13850_REG_PLL2_DIV_SRAM_DAC,
+		  OV13850_PLL2_DIV_SRAM_DAC_4, &ret);
+	cci_write(rm, OV13850_REG_PLL2_DIVP_L, clk->pll2.divp & 0xff, &ret);
+	cci_write(rm, OV13850_REG_PLL2_DIVP_H,
+		  OV13850_PLL2_PUMP_DIV | (clk->pll2.divp >> 8), &ret);
+
+	cci_write(rm, OV13850_REG_MIPI_PCLK_PERIOD, clk->pclk_period, &ret);
+
+	return ret;
+}
+
+static void ov13850_fill_fmt(const struct v4l2_rect *crop,
 			     struct v4l2_mbus_framefmt *fmt)
 {
 	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
-	fmt->width = mode->width;
-	fmt->height = mode->height;
+	fmt->width = crop->width;
+	fmt->height = crop->height;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -429,10 +647,9 @@ static int ov13850_set_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_state *state,
 			   struct v4l2_subdev_format *fmt)
 {
-	struct ov13850 *ov13850 = to_ov13850(sd);
-
-	/* only one mode supported for now */
-	ov13850_fill_fmt(ov13850->cur_mode, &fmt->format);
+	/* The format follows the crop, without binning or subsampling */
+	ov13850_fill_fmt(v4l2_subdev_state_get_crop(state, fmt->pad),
+			 &fmt->format);
 	*v4l2_subdev_state_get_format(state, fmt->pad) = fmt->format;
 
 	return 0;
@@ -453,16 +670,16 @@ static int ov13850_enum_frame_size(struct v4l2_subdev *sd,
 				   struct v4l2_subdev_state *state,
 				   struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(ov13850_supported_modes))
+	if (fse->index != 0)
 		return -EINVAL;
 
 	if (fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
 		return -EINVAL;
 
-	fse->min_width = ov13850_supported_modes[fse->index].width;
-	fse->max_width = ov13850_supported_modes[fse->index].width;
-	fse->max_height = ov13850_supported_modes[fse->index].height;
-	fse->min_height = ov13850_supported_modes[fse->index].height;
+	fse->min_width = ov13850_active_area.width;
+	fse->max_width = ov13850_active_area.width;
+	fse->max_height = ov13850_active_area.height;
+	fse->min_height = ov13850_active_area.height;
 
 	return 0;
 }
@@ -487,44 +704,41 @@ static int ov13850_get_selection(struct v4l2_subdev *sd,
 	switch (sel->target) {
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
-		sel->r.top = 0;
-		sel->r.left = 0;
-		sel->r.width = OV13850_PIXEL_ARRAY_WIDTH;
-		sel->r.height = OV13850_PIXEL_ARRAY_HEIGHT;
+		sel->r = ov13850_native_area;
 		return 0;
 	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, sel->pad);
+		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-		sel->r.top = OV13850_DUMMY_ROWS;
-		sel->r.left = OV13850_DUMMY_COLUMNS;
-		sel->r.width =
-			OV13850_PIXEL_ARRAY_WIDTH - 2 * OV13850_DUMMY_COLUMNS;
-		sel->r.height =
-			OV13850_PIXEL_ARRAY_HEIGHT - 2 * OV13850_DUMMY_ROWS;
+		sel->r = ov13850_active_area;
 		return 0;
 	}
 
 	return -EINVAL;
 }
 
-static int ov13850_setup_timings(struct ov13850 *ov13850)
+static int ov13850_setup_timings(struct ov13850 *ov13850,
+				 struct v4l2_subdev_state *state)
 {
-	const struct ov13850_mode *mode = ov13850->cur_mode;
+	const struct v4l2_mbus_framefmt *fmt =
+		v4l2_subdev_state_get_format(state, 0);
+	const struct v4l2_rect *crop = v4l2_subdev_state_get_crop(state, 0);
 	struct regmap *rm = ov13850->regmap;
-	u32 h_start = OV13850_DUMMY_COLUMNS - OV13850_WIN_OFFSET;
-	u32 v_start = OV13850_DUMMY_ROWS - OV13850_WIN_OFFSET;
+	u32 h_start = crop->left - OV13850_WIN_OFFSET;
+	u32 v_start = crop->top - OV13850_WIN_OFFSET;
 	int ret = 0;
 
 	cci_write(rm, OV13850_REG_H_CROP_START, h_start, &ret);
 	cci_write(rm, OV13850_REG_V_CROP_START, v_start, &ret);
 	cci_write(rm, OV13850_REG_H_CROP_END,
-		  h_start + mode->width + 2 * OV13850_WIN_OFFSET - 1, &ret);
+		  h_start + crop->width + 2 * OV13850_WIN_OFFSET - 1, &ret);
 	cci_write(rm, OV13850_REG_V_CROP_END,
-		  v_start + mode->height + 2 * OV13850_WIN_OFFSET - 1, &ret);
+		  v_start + crop->height + 2 * OV13850_WIN_OFFSET - 1, &ret);
 
-	cci_write(rm, OV13850_REG_H_OUTPUT_SIZE, mode->width, &ret);
-	cci_write(rm, OV13850_REG_V_OUTPUT_SIZE, mode->height, &ret);
+	cci_write(rm, OV13850_REG_H_OUTPUT_SIZE, fmt->width, &ret);
+	cci_write(rm, OV13850_REG_V_OUTPUT_SIZE, fmt->height, &ret);
 
-	cci_write(rm, OV13850_REG_HTS, mode->hts_def, &ret);
+	cci_write(rm, OV13850_REG_HTS, OV13850_HTS, &ret);
 
 	cci_write(rm, OV13850_REG_H_WIN_OFF, OV13850_WIN_OFFSET, &ret);
 	cci_write(rm, OV13850_REG_V_WIN_OFF, OV13850_WIN_OFFSET, &ret);
@@ -537,7 +751,6 @@ static int ov13850_enable_streams(struct v4l2_subdev *sd,
 				  u64 streams_mask)
 {
 	struct ov13850 *ov13850 = to_ov13850(sd);
-	const struct ov13850_mode *mode = ov13850->cur_mode;
 	struct regmap *rm = ov13850->regmap;
 	struct device *dev = ov13850->dev;
 	int ret;
@@ -557,13 +770,13 @@ static int ov13850_enable_streams(struct v4l2_subdev *sd,
 
 	fsleep(OV13850_RESET_DELAY_US);
 
+	ret = ov13850_write_clocks(ov13850);
 	cci_multi_reg_write(rm, ov13850_global_regs,
 			    ARRAY_SIZE(ov13850_global_regs), &ret);
-	cci_multi_reg_write(rm, mode->reg_list, mode->num_regs, &ret);
 	if (ret)
 		goto err_rpm_put;
 
-	ret = ov13850_setup_timings(ov13850);
+	ret = ov13850_setup_timings(ov13850, state);
 	if (ret)
 		goto err_rpm_put;
 
@@ -677,8 +890,10 @@ static int ov13850_init_state(struct v4l2_subdev *sd,
 {
 	struct v4l2_mbus_framefmt *fmt =
 		v4l2_subdev_state_get_format(state, 0);
+	struct v4l2_rect *crop = v4l2_subdev_state_get_crop(state, 0);
 
-	ov13850_fill_fmt(&ov13850_supported_modes[0], fmt);
+	*crop = ov13850_active_area;
+	ov13850_fill_fmt(crop, fmt);
 
 	return 0;
 }
@@ -716,14 +931,17 @@ static int ov13850_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct v4l2_ctrl *exposure = ov13850->exposure;
 	struct regmap *regmap = ov13850->regmap;
 	struct device *dev = ov13850->dev;
+	struct v4l2_subdev_state *state =
+		v4l2_subdev_get_locked_active_state(&ov13850->subdev);
+	const struct v4l2_mbus_framefmt *fmt =
+		v4l2_subdev_state_get_format(state, 0);
 	s64 max_expo;
 	int ret = 0;
 
 	/* Propagate change of current control to all related controls */
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		/* Update max exposure while meeting expected vblanking */
-		max_expo = ov13850->cur_mode->height + ctrl->val -
-			   OV13850_EXPOSURE_MARGIN;
+		max_expo = fmt->height + ctrl->val - OV13850_EXPOSURE_MARGIN;
 		ret = __v4l2_ctrl_modify_range(exposure, exposure->minimum,
 					       max_expo, exposure->step,
 					       exposure->default_value);
@@ -744,7 +962,7 @@ static int ov13850_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_VBLANK:
 		cci_write(regmap, OV13850_REG_VTS,
-			  ctrl->val + ov13850->cur_mode->height, &ret);
+			  ctrl->val + fmt->height, &ret);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		ret = ov13850_enable_test_pattern(ov13850, ctrl->val);
@@ -783,7 +1001,8 @@ static const struct v4l2_ctrl_ops ov13850_ctrl_ops = {
 
 static int ov13850_initialize_controls(struct ov13850 *ov13850)
 {
-	const struct ov13850_mode *mode = ov13850->cur_mode;
+	const struct v4l2_rect *crop = &ov13850_active_area;
+	s64 pixel_rate = ov13850->clocks.pixel_rate;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *handler;
 	s64 exposure_max, vblank_def, hblank_def;
@@ -799,32 +1018,31 @@ static int ov13850_initialize_controls(struct ov13850 *ov13850)
 	if (ret)
 		return ret;
 
-	ctrl = v4l2_ctrl_new_int_menu(handler, NULL, V4L2_CID_LINK_FREQ,
-				      ARRAY_SIZE(ov13850_link_freq_menu) - 1,
-				      0, ov13850_link_freq_menu);
+	ctrl = v4l2_ctrl_new_int_menu(handler, NULL, V4L2_CID_LINK_FREQ, 0, 0,
+				      &ov13850->link_freq);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
-			  mode->pixel_rate, mode->pixel_rate, 1,
-			  mode->pixel_rate);
+			  pixel_rate, pixel_rate, 1, pixel_rate);
 
-	hblank_def = mode->hts_def - mode->width;
+	hblank_def = OV13850_HTS - crop->width;
 	ctrl = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK, hblank_def,
 				 hblank_def, 1, hblank_def);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	vblank_def = mode->vts_def - mode->height;
+	vblank_def = OV13850_VTS_DEFAULT - crop->height;
 	v4l2_ctrl_new_std(handler, &ov13850_ctrl_ops, V4L2_CID_VBLANK,
-			  vblank_def, OV13850_VTS_MAX - mode->height, 1,
+			  vblank_def, OV13850_VTS_MAX - crop->height, 1,
 			  vblank_def);
 
-	exposure_max = mode->vts_def - OV13850_EXPOSURE_MARGIN;
+	exposure_max = OV13850_VTS_DEFAULT - OV13850_EXPOSURE_MARGIN;
 	ov13850->exposure =
 		v4l2_ctrl_new_std(handler, &ov13850_ctrl_ops, V4L2_CID_EXPOSURE,
 				  OV13850_EXPOSURE_MIN, exposure_max,
-				  OV13850_EXPOSURE_STEP, mode->exp_def);
+				  OV13850_EXPOSURE_STEP,
+				  OV13850_EXPOSURE_DEFAULT);
 
 	v4l2_ctrl_new_std(handler, &ov13850_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  OV13850_GAIN_MIN, OV13850_GAIN_MAX,
@@ -892,14 +1110,15 @@ static int ov13850_configure_regulators(struct ov13850 *ov13850)
 				       ov13850->supplies);
 }
 
-static int ov13850_check_hwcfg(struct device *dev)
+static int ov13850_check_hwcfg(struct ov13850 *ov13850)
 {
+	struct device *dev = ov13850->dev;
 	struct fwnode_handle *fwnode = dev_fwnode(dev);
 	struct v4l2_fwnode_endpoint bus_cfg = {
 		.bus_type = V4L2_MBUS_CSI2_DPHY,
 	};
 	struct fwnode_handle *endpoint;
-	unsigned long link_freq_bitmap;
+	unsigned int i;
 	int ret;
 
 	endpoint = fwnode_graph_get_next_endpoint(fwnode, NULL);
@@ -917,11 +1136,21 @@ static int ov13850_check_hwcfg(struct device *dev)
 		goto out_free_bus_cfg;
 	}
 
-	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
-				       bus_cfg.nr_of_link_frequencies,
-				       ov13850_link_freq_menu,
-				       ARRAY_SIZE(ov13850_link_freq_menu),
-				       &link_freq_bitmap);
+	/* Use the first link frequency the clock tree can be configured for */
+	ret = -EINVAL;
+	for (i = 0; i < bus_cfg.nr_of_link_frequencies; i++) {
+		if (!ov13850_calc_clocks(ov13850->clock_rate,
+					 bus_cfg.link_frequencies[i],
+					 &ov13850->clocks)) {
+			ov13850->link_freq = bus_cfg.link_frequencies[i];
+			ret = 0;
+			break;
+		}
+	}
+	if (ret)
+		dev_err_probe(dev, ret,
+			      "No usable link frequency with a %u Hz external clock\n",
+			      ov13850->clock_rate);
 
 out_free_bus_cfg:
 	v4l2_fwnode_endpoint_free(&bus_cfg);
@@ -936,17 +1165,11 @@ static int ov13850_probe(struct i2c_client *client)
 	struct ov13850 *ov13850;
 	int ret;
 
-	ret = ov13850_check_hwcfg(dev);
-	if (ret)
-		return ret;
-
 	ov13850 = devm_kzalloc_obj(dev, *ov13850);
 	if (!ov13850)
 		return -ENOMEM;
 
 	ov13850->dev = dev;
-
-	ov13850->cur_mode = &ov13850_supported_modes[0];
 
 	ov13850->extclk = devm_v4l2_sensor_clk_get(dev, NULL);
 	if (IS_ERR(ov13850->extclk))
@@ -954,10 +1177,15 @@ static int ov13850_probe(struct i2c_client *client)
 				     "Failed to get external clock\n");
 
 	ov13850->clock_rate = clk_get_rate(ov13850->extclk);
-	if (ov13850->clock_rate != OV13850_EXTCLK_FREQ)
+	if (ov13850->clock_rate < OV13850_EXTCLK_MIN ||
+	    ov13850->clock_rate > OV13850_EXTCLK_MAX)
 		return dev_err_probe(dev, -EINVAL,
-				     "External clock rate mismatch: got %u Hz, expected %lu Hz\n",
-				     ov13850->clock_rate, OV13850_EXTCLK_FREQ);
+				     "External clock rate %u Hz out of range\n",
+				     ov13850->clock_rate);
+
+	ret = ov13850_check_hwcfg(ov13850);
+	if (ret)
+		return ret;
 
 	ov13850->regmap = devm_cci_regmap_init_i2c(client, 16);
 	if (IS_ERR(ov13850->regmap))
@@ -1001,8 +1229,11 @@ static int ov13850_probe(struct i2c_client *client)
 	sd->entity.function = MEDIA_ENT_F_CAM_SENSOR;
 	ov13850->pad.flags = MEDIA_PAD_FL_SOURCE;
 	ret = media_entity_pads_init(&sd->entity, 1, &ov13850->pad);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err_probe(dev, ret,
+			      "Failed to initialize the entity pads\n");
 		goto err_power_off;
+	}
 
 	sd->state_lock = ov13850->ctrl_handler.lock;
 	ret = v4l2_subdev_init_finalize(sd);

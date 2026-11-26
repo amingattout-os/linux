@@ -4,31 +4,39 @@
 $id: http://devicetree.org/schemas/media/i2c/ovti,ov4689.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Omnivision OV4689 CMOS
+title: OmniVision OV13850 and OV4689 Image Sensors
 
 maintainers:
   - Mikhail Rudenko <mike.rudenko@gmail.com>
+  - Amin Gattout <amin.gattout@gmail.com>
 
 description: |
-  The Omnivision OV4689 is a high performance, 1/3-inch, 4 megapixel
-  image sensor. Ihis chip supports high frame rate speeds up to 90 fps
-  at 2688x1520 resolution. It is programmable through an I2C
-  interface, and sensor output is sent via 1/2/4 lane MIPI CSI-2
-  connection.
+  The OmniVision OV4689 is a high performance, 1/3-inch, 4 megapixel
+  image sensor. This chip supports high frame rate speeds up to 90 fps
+  at 2688x1520 resolution.
+
+  The OmniVision OV13850 is a 1/3.06-inch, 13.2 megapixel image sensor.
+  This chip supports up to 30 fps at 4224x3136 resolution.
+
+  Both sensors are programmable through an I2C interface, and sensor
+  output is sent via 1/2/4 lane MIPI CSI-2 connection.
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
 
 properties:
   compatible:
-    const: ovti,ov4689
+    enum:
+      - ovti,ov13850
+      - ovti,ov4689
 
   reg:
     maxItems: 1
 
   clocks:
     description:
-      External clock (XVCLK) for the sensor, 6-64 MHz
+      External clock for the sensor (XVCLK on OV4689, EXTCLK on OV13850),
+      6-64 MHz
     maxItems: 1
 
   dovdd-supply:
@@ -41,7 +49,8 @@ properties:
 
   dvdd-supply:
     description:
-      Digital core voltage supply, 1.1-1.3 V
+      Digital core voltage supply, 1.1-1.3 V on OV4689, 1.14-1.26 V on
+      OV13850
 
   powerdown-gpios:
     description:
@@ -81,6 +90,9 @@ properties:
         required:
           - data-lanes
           - link-frequencies
+
+    required:
+      - endpoint
 
 required:
   - compatible

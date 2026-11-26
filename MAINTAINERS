@@ -20758,7 +20758,7 @@ OMNIVISION OV13850 SENSOR DRIVER
 M:	Amin Gattout <amin.gattout@gmail.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
-F:	Documentation/devicetree/bindings/media/i2c/ovti,ov13850.yaml
+F:	Documentation/devicetree/bindings/media/i2c/ovti,ov4689.yaml
 F:	drivers/media/i2c/ov13850.c
 
 OMNIVISION OV13858 SENSOR DRIVER
